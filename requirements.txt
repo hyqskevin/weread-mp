@@ -1,0 +1,8 @@
+# 核心依赖
+requests>=2.32.0
+PyYAML>=6.0
+beautifulsoup4>=4.13.0
+lxml>=6.0.0
+
+# 可选：正文抓取 / 扫码登录需要
+# playwright>=1.55.0

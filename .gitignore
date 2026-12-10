@@ -1,0 +1,39 @@
+# ---- 私人配置（含订阅列表，不入库）----
+config.yaml
+config.local.yaml
+*.local.yaml
+
+# ---- 本地数据（数据库、凭据、浏览器 profile、流水线中间产物）----
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.db.bak-*
+wx.lic
+*.lic
+*.bak-prune-*
+
+# ---- 生成的简报与报告 ----
+reports/
+*.report.md
+*_daily_*.md
+
+# ---- 日志 ----
+logs/
+*.log
+*.err
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# ---- IDE / OS / 工具 ----
+.vscode/
+.idea/
+.DS_Store
+.workbuddy/
