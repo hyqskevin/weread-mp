@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""修复文章原文链接：从内容页 HTML 的 msg_link / og:url 提取真实链接。
+"""修复文章原文链接。
 
 为什么需要：微信读书 reviewId 末段（~pFcV15fut...）是微信读书内部 ID，
 不是 mp.weixin.qq.com/s/ 的短链 token，直接拼会得到「参数错误」。
+
+三条路径（按优先级）：
+  A. review/single  —— 轻量（~2.5 KB），直接给 doc_url，**首选**
+  B. 内容页 HTML    —— 3-4 MB，从 msg_link / og:url 提取，链接最完整
+  C. 短链推导       —— 由 id 尾段推导 + og:title 校验，兜底
 
 用法：
     ./scripts/run.sh fix_links.py            # 只修仍是短链/缺失形式的
     ./scripts/run.sh fix_links.py --all      # 修所有缺链接/占位链接的
     ./scripts/run.sh fix_links.py --all --force  # 强制重取全部
     ./scripts/run.sh fix_links.py MP_WXS_xxx # 指定号
+    ./scripts/run.sh fix_links.py --no-light # 跳过路径 A，只用内容页（慢）
 """
 import os
-import re
 import sys
 import time
 
@@ -39,19 +44,29 @@ def resolve_review_id(row):
     return review_id_of(row["id"], row["mp_id"]), "derived"
 
 
-def repair_one(wr, row):
+def repair_one(wr, row, use_light=True):
     """尝试为一条文章补出真实原文链接。
 
-    两条路径：
-      A. 内容页取 msg_link / og:url —— 最准（含 mid/sn/chksm 完整参数）
-      B. 由 id 尾段推导短链 —— 兜底（内容页已失效时仍可能可用）
-
     返回 (url, method) ；都失败返回 (None, reason)。
+
+    use_light=False 时跳过路径 A（review/single），只用内容页。
     """
     aid, mp_id, title = row["id"], row["mp_id"], row["title"]
-
-    # 路径 A：内容页
     rid, _src = resolve_review_id(row)
+
+    # 路径 A：review/single（轻量，直接给 doc_url）
+    if rid and use_light:
+        try:
+            mp, reason = wr.review_single(rid)
+        except Exception as e:
+            mp, reason = None, f"异常 {str(e)[:30]}"
+        if mp and mp.get("doc_url"):
+            return mp["doc_url"].split("#rd")[0], "review/single"
+        # err_-2003 = 文章已被删除/下架，后面两条路也救不回来，直接返回
+        if reason == "err_-2003":
+            return None, "文章已删除/下架(-2003)"
+
+    # 路径 B：内容页 HTML
     if rid:
         try:
             html, reason = wr.content_detail(rid)
@@ -62,7 +77,7 @@ def repair_one(wr, row):
             if link:
                 return link, "内容页"
 
-    # 路径 B：短链推导 + 校验
+    # 路径 C：短链推导 + 校验
     short = short_url_of(aid, mp_id)
     if short:
         ok, page_title = wr.verify_short_url(short, title)
@@ -77,6 +92,7 @@ def main():
     args = [a for a in sys.argv[1:] if a.startswith("MP_WXS_")]
     force_all = "--all" in sys.argv
     force = "--force" in sys.argv
+    use_light = "--no-light" not in sys.argv
 
     if force_all and not args:
         if force:
@@ -98,7 +114,8 @@ def main():
             f"WHERE {where} "
             "ORDER BY (a.publish_time=0), a.publish_time DESC LIMIT 600")
 
-    print(f"待修复 {len(rows)} 篇")
+    print(f"待修复 {len(rows)} 篇"
+          f"（{'含 review/single 快速路径' if use_light else '仅内容页'}）")
     if not rows:
         return 0
 
@@ -108,7 +125,7 @@ def main():
     methods = {}
     for i, r in enumerate(rows, 1):
         aid, title = r["id"], r["title"]
-        url, why = repair_one(wr, r)
+        url, why = repair_one(wr, r, use_light=use_light)
         if url:
             execute("UPDATE articles SET url=? WHERE id=?", (url, aid))
             fixed += 1

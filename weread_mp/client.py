@@ -59,8 +59,15 @@ def hdrs(cookies):
     }
 
 
-def renew(cookies):
-    """用 wr_rt 换新的 wr_skey。Cookie 必须注入 session jar。"""
+def renew(cookies, keep_rt=True):
+    """用 wr_rt 换新的 wr_skey。Cookie 必须注入 session jar。
+
+    keep_rt=True（默认）：只接受服务端返回的 wr_skey，不覆盖 wr_rt。
+      续期时服务端可能同时轮换 wr_rt，但拿到的值有时是「即将失效」的那一版，
+      直接覆盖会把长效凭据冲掉，导致后续所有请求 -2012（需重新扫码）。
+      保守做法是只换 skey —— skey 每次都会重新签发，够用。
+    keep_rt=False：接受服务端返回的 wr_rt（仅在确认要跟随轮换时用）。
+    """
     s = requests.Session()
     s.headers.update(hdrs(cookies))
     s.headers["Content-Type"] = "application/json"
@@ -72,8 +79,9 @@ def renew(cookies):
     except Exception as e:
         print("[renew] 异常:", str(e)[:80])
         return cookies
+    accept = {"wr_skey", "wr_vid"} | (set() if keep_rt else {"wr_rt"})
     for c in s.cookies:
-        if c.name in ("wr_skey", "wr_rt", "wr_vid") and c.value:
+        if c.name in accept and c.value:
             cookies[c.name] = c.value
     return cookies
 
@@ -91,7 +99,10 @@ def verify(cookies):
 
 
 def load_cookies(auto_renew=True):
-    """读取 Cookie 并确保可用（自动续期）。失败返回 (None, vid)，需扫码。"""
+    """读取 Cookie 并确保可用（自动续期）。失败返回 (None, vid)，需扫码。
+
+    续期只换 wr_skey（见 renew 的 keep_rt 说明），避免把 wr_rt 冲掉。
+    """
     lic = read_lic()
     cookies = cookie_dict((lic.get("weread_data") or {}).get("cookie", ""))
     vid = (lic.get("weread_data") or {}).get("vid", "")
@@ -184,6 +195,35 @@ class Weread:
         if expect_title and not titles_match(page_title, expect_title):
             return False, page_title
         return True, page_title
+
+    def review_single(self, review_id):
+        """取单篇文章的结构化元信息（轻量，替代 content 页）。
+
+        GET /web/mp/review/single?reviewId=xxx  —— 2026-12 实测可用。
+
+        返回 (mpInfo, reason)：
+          ({...}, "")          成功，mpInfo 含 title / doc_url / pic_url /
+                               mp_name / content(摘要) / time / avatar
+          (None, "err_xxx")    接口返回 errCode
+          (None, "no_mpInfo")  响应里没有 mpInfo（文章已删除 / 下架）
+
+        相比 content()（3-4 MB HTML）：
+          - 响应只有 ~2.5 KB，快约 3 个数量级
+          - **直接给 doc_url 真实原文链接**，不必解析 HTML
+          - 不含正文 HTML，需要正文时仍用 content()
+        """
+        r = self._get("/web/mp/review/single", {"reviewId": review_id})
+        try:
+            j = r.json()
+        except (ValueError, TypeError):
+            return None, "not_json"
+        code = j.get("errCode", j.get("errcode"))
+        if code:
+            return None, f"err_{code}"
+        mp = (j.get("review") or {}).get("mpInfo") or {}
+        if not mp:
+            return None, "no_mpInfo"
+        return mp, ""
 
     def articles_page(self, book_id, offset=0):
         """历史推文列表。

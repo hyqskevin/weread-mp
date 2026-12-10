@@ -220,6 +220,15 @@ weread_data:
 `POST /web/login/renewal` 必须把 Cookie **注入 `requests.Session` 的 cookie jar**
 （`domain=weread.qq.com`），只放在 `Cookie` 请求头里的话，服务端会按游客处理返回 `-2013`。
 
+**不要覆盖 `wr_rt`**。续期时服务端可能同时轮换 `wr_rt`，但返回的值有时是
+「即将失效」的那一版。`load_cookies()` 连续 4 轮快速续期会把它冲掉，
+之后所有接口返回 `-2012 登录超时`，只能重新扫码。
+
+所以 `renew()` 默认 `keep_rt=True` —— 只接受服务端返回的 `wr_skey`，
+不动 `wr_rt`。`wr_skey` 每次都会重新签发，够用。
+
+> 排查问题时**不要手动反复调 `renew()`**，要测续期就走完整的 `load_cookies()` 流程。
+
 ---
 
 ## 通过 API 获取公众号信息
@@ -233,6 +242,7 @@ weread_data:
 |---|---|---|---|
 | `/web/shelf/sync` | GET | 书架列表（**订阅号的来源**）、登录态验活 | ✅ 可用 |
 | `/api/mp/cover` | GET | 某公众号最新一篇文章的元信息 | ✅ 可用 |
+| `/web/mp/review/single` | GET | **单篇文章元信息（轻量，含 `doc_url` 原文链接）** | ✅ 可用 |
 | `/web/mp/content` | GET | 文章内容页 HTML（正文、图片、原文链接都在这） | ✅ 可用 |
 | `/mp/shelf/addToShelf` | POST | 把公众号加入书架 | ✅ 可用 |
 | `/api/store/search` | GET | 按关键词搜索 | ❌ **已失效** |
@@ -246,7 +256,14 @@ weread_data:
   四个分组（`results[].type` 分别是 1/7/2/3/5），`MP_WXS_` 出现 0 次。
   试过 `scope=16..20,0,1,100` 各种组合，都拿不到公众号。
 - `/web/mp/articles` 对所有公众号一律返回 `{"errCode":-2041}`，
-  换 Referer、换参数名（`maxIdx`/`count`/`synckey`/`page`/`mpId`）都一样。
+  换 Referer、换参数名（`maxIdx`/`count`/`synckey`/`page`/`mpId`）、换 UA、换域名都一样。
+
+`articles` 的失效时间点可以从库里反推：**2026-11-04 之后**。
+那天有 938 篇入库、覆盖到 1 月发布的老文章，是回补最后一次成功；
+11-05 起每天入库的 `min(publish_time)` 都等于入库日期，即纯增量。
+
+⚠️ 前端 JS 里**仍在调用** `/web/mp/articles`（有 `FETCH_MP_ARTICLES` 代码），
+所以不是接口被删，是服务端主动返回 `-2041` —— 更像风控或灰度，值得隔段时间复测。
 
 影响：
 
@@ -255,6 +272,45 @@ weread_data:
   增量采集（`collect.py`）走 `/api/mp/cover`，**不受影响**。
 
 如果哪天这两个接口恢复了，脚本里的逻辑都还在，改一下报错分支就能接着用。
+
+### /web/mp/review/single —— 轻量元信息（推荐）
+
+这个接口前端在用但没文档，是从 reader 页的 JS bundle 里挖出来的。
+**只要有 `reviewId` 就能查单篇文章**，不依赖 `articles` 列表。
+
+```
+GET /web/mp/review/single?reviewId=MP_WXS_{fake}_{token}
+```
+
+```python
+mp, reason = wr.review_single(review_id)
+# mp = {
+#   "title":    "文章标题",
+#   "doc_url":  "https://mp.weixin.qq.com/s?__biz=...&sn=...",  ← 真实原文链接
+#   "content":  "摘要文本（不是正文 HTML）",
+#   "mp_name":  "公众号名",
+#   "pic_url":  "封面图",
+#   "avatar":   "头像",
+#   "time":     1796867766,   # 发布时间戳
+# }
+# reason: "" | "err_-2003"（文章已删除/下架）| "err_xxx" | "no_mpInfo" | "not_json"
+```
+
+相比 `content()`（3-4 MB HTML）：
+
+| | `review/single` | `content` |
+|---|---|---|
+| 响应大小 | ~2.5 KB | 3-4 MB |
+| 原文链接 | 直接给 `doc_url` | 要解析 `msg_link` / `og:url` |
+| 正文 HTML | ❌ 只有摘要 | ✅ 完整 |
+| 海报图片 | ❌ | ✅ `data-src` |
+
+**补链接优先用它**：`fix_links.py` 已改成三条路径 —— `review/single` → 内容页 → 短链推导。
+需要正文或海报图时才用 `content()`。
+
+实测（2026-12-10）：库内 2125 条有 `review_id` 的文章里，25 条缺链接，
+用这个接口补齐 16 条；剩下 9 条返回 `err_-2003`（已被删除/下架），
+其中 8 条有人工补录的镜像链接，1 条确实无链接。
 
 ### 怎么拿 bookId
 
@@ -408,7 +464,7 @@ if not link:
 | `scripts/tags.py` | 标签管理（临时调整用，会被 `sync.py` 覆盖） |
 | `scripts/collect.py` | 增量采集最新文章 |
 | `scripts/backfill.py` | 历史回补（⚠️ 接口已失效） |
-| `scripts/fix_links.py` | 补真实原文链接 |
+| `scripts/fix_links.py` | 补真实原文链接（优先 `review/single` 快速路径） |
 | `scripts/prune.py` | 清理过期文章（`collect` 自动调用） |
 | `scripts/report.py` | **生成标签日报简报** |
 | `scripts/status.py` | 状态总览（配置 / 凭据 / 订阅量 / 标签） |
@@ -433,6 +489,7 @@ if not link:
 ./scripts/run.sh collect.py MP_WXS_xxx      # 指定号
 ./scripts/run.sh collect.py --fetch-content # 带正文（慢，易风控）
 ./scripts/run.sh fix_links.py --all         # 补原文链接
+./scripts/run.sh fix_links.py --all --no-light  # 跳过 review/single，只用内容页（慢）
 
 # 日报
 ./scripts/run.sh report.py                  # 用 config.yaml 的 report.default_tag
