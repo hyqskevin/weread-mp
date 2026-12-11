@@ -59,14 +59,20 @@ def hdrs(cookies):
     }
 
 
-def renew(cookies, keep_rt=True):
+def renew(cookies):
     """用 wr_rt 换新的 wr_skey。Cookie 必须注入 session jar。
 
-    keep_rt=True（默认）：只接受服务端返回的 wr_skey，不覆盖 wr_rt。
-      续期时服务端可能同时轮换 wr_rt，但拿到的值有时是「即将失效」的那一版，
-      直接覆盖会把长效凭据冲掉，导致后续所有请求 -2012（需重新扫码）。
-      保守做法是只换 skey —— skey 每次都会重新签发，够用。
-    keep_rt=False：接受服务端返回的 wr_rt（仅在确认要跟随轮换时用）。
+    ⚠️ wr_rt 是**轮换式 refresh token**：续期时服务端会签发新的 wr_rt
+    并**立即作废旧的**。所以必须接受服务端返回的 wr_rt —— 丢弃它的话，
+    下次续期必然 -2013 鉴权失败，只能重新扫码。
+
+    历史教训：曾以为「不覆盖 wr_rt 更安全」而丢弃服务端返回的值，
+    结果每次续期都在消耗旧 token 却不保存新的，一轮之后 wr_rt 彻底作废。
+    而且当时测不出来 —— verify() 靠的是 wr_skey（1-2h 有效），
+    wr_rt 坏了要等 skey 过期才暴露。
+
+    另注：续期失败时服务端会通过 Set-Cookie 把 wr_skey / wr_vid 清空
+    （Expires=1970），所以失败后必须重新扫码，不能靠旧 skey 硬撑。
     """
     s = requests.Session()
     s.headers.update(hdrs(cookies))
@@ -74,20 +80,35 @@ def renew(cookies, keep_rt=True):
     for k, v in cookies.items():
         s.cookies.set(k, v, domain="weread.qq.com", path="/")
     try:
-        s.post(BASE + "/web/login/renewal",
-               data='{"rq":"%2Fweb%2Fbook%2Fread","ql":true}', timeout=20)
+        r = s.post(BASE + "/web/login/renewal",
+                   data='{"rq":"%2Fweb%2Fbook%2Fread","ql":true}', timeout=20)
     except Exception as e:
         print("[renew] 异常:", str(e)[:80])
         return cookies
-    accept = {"wr_skey", "wr_vid"} | (set() if keep_rt else {"wr_rt"})
+    # 续期失败时服务端会清空凭据，此时返回原 cookies 也没用，
+    # 调用方（load_cookies）会继续 verify 并最终判定失效。
+    try:
+        j = r.json()
+    except (ValueError, TypeError):
+        j = {}
+    code = j.get("errCode", j.get("errcode"))
+    if code:
+        print(f"[renew] 续期失败 errCode={code}（{j.get('errMsg', '')}）"
+              f" —— wr_rt 可能已失效，需重新扫码")
+        return cookies
     for c in s.cookies:
-        if c.name in accept and c.value:
+        if c.name in ("wr_skey", "wr_rt", "wr_vid") and c.value:
             cookies[c.name] = c.value
     return cookies
 
 
 def verify(cookies):
-    """登录态验证。userVid 必须传空字符串，否则触发 -2012。"""
+    """登录态验证。userVid 必须传空字符串，否则触发 -2012。
+
+    注意：这里验的是 wr_skey（1-2h 有效）。**wr_rt 是否有效测不出来** ——
+    要等 skey 过期、真正需要续期时才会暴露。所以 verify=True 不代表
+    明天还能用，只代表此刻能请求。
+    """
     try:
         r = requests.get(BASE + "/web/shelf/sync",
                          params={"userVid": "", "synckey": 0},
@@ -98,10 +119,37 @@ def verify(cookies):
         return False
 
 
+def probe_rt(cookies):
+    """探测 wr_rt 是否还活着（不看 skey）。
+
+    发一个必然需要鉴权的请求后，看服务端是否返回 -2013（鉴权失败）——
+    这说明 wr_rt 已作废。返回 (alive, detail)。
+
+    仅用于诊断，别放进常规流程（会额外消耗一次续期机会）。
+    """
+    s = requests.Session()
+    s.headers.update(hdrs(cookies))
+    s.headers["Content-Type"] = "application/json"
+    for k, v in cookies.items():
+        s.cookies.set(k, v, domain="weread.qq.com", path="/")
+    try:
+        r = s.post(BASE + "/web/login/renewal",
+                   data='{"rq":"%2Fweb%2Fbook%2Fread","ql":true}', timeout=20)
+        j = r.json()
+    except Exception as e:
+        return False, f"异常 {str(e)[:60]}"
+    code = j.get("errCode", j.get("errcode"))
+    if code == -2013:
+        return False, "wr_rt 已作废（-2013 鉴权失败），需重新扫码"
+    if code:
+        return False, f"errCode={code} {j.get('errMsg', '')}"
+    return True, "wr_rt 有效"
+
+
 def load_cookies(auto_renew=True):
     """读取 Cookie 并确保可用（自动续期）。失败返回 (None, vid)，需扫码。
 
-    续期只换 wr_skey（见 renew 的 keep_rt 说明），避免把 wr_rt 冲掉。
+    续期会轮换 wr_rt，renew() 必须保存服务端返回的新值（见其 docstring）。
     """
     lic = read_lic()
     cookies = cookie_dict((lic.get("weread_data") or {}).get("cookie", ""))
@@ -117,6 +165,8 @@ def load_cookies(auto_renew=True):
         print(f"[auth] 第 {i + 1} 轮续期…")
         cookies = renew(cookies)
         time.sleep(2)
+    print("[auth] ❌ 续期 4 轮后仍不可用，wr_rt 很可能已作废，请重新扫码：")
+    print("        ./scripts/run.sh login.py")
     return None, vid
 
 
